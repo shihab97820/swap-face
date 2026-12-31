@@ -1,6 +1,6 @@
 /* SwapFace service worker: cache the app shell so it opens offline.
    CDN libraries/models are cached at runtime after first use. */
-const CACHE = 'swapface-v1';
+const CACHE = 'swapface-v2';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'icon.svg', 'manifest.webmanifest'];
 
 self.addEventListener('install', event => {
@@ -19,7 +19,8 @@ self.addEventListener('activate', event => {
 
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  const isCdn = url.hostname === 'cdn.jsdelivr.net';
+  const isCdn = url.hostname === 'cdn.jsdelivr.net' ||
+    url.hostname === 'huggingface.co' || url.hostname.endsWith('.hf.co');
   if (event.request.method !== 'GET') return;
   if (isCdn || url.origin === self.location.origin) {
     event.respondWith(

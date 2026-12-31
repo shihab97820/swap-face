@@ -89,6 +89,7 @@
   </main>
 
   <div class="quick">
+    <div class="seg" data-seg="swapMode" aria-label="Swap mode"><button type="button" data-val="full" class="on">Full Head</button><button type="button" data-val="face">Face Only</button></div>
     <button class="chip on" type="button" data-toggle="enhance" aria-pressed="true">Enhance</button>
     <button class="chip on" type="button" data-toggle="skin" aria-pressed="true">Skin Match</button>
     <button class="chip on" type="button" data-toggle="lighting" aria-pressed="true">Lighting</button>
@@ -112,17 +113,32 @@
         <div class="opt"><label>Expression</label>
           <div class="seg" data-seg="expression"><button type="button" data-val="target" class="on">Target</button><button type="button" data-val="source">Source</button></div>
         </div>
-        <div class="opt"><label>Blend <span data-valfor="blend">80%</span></label>
-          <input class="range" type="range" min="0" max="100" value="80" data-range="blend">
+        <div class="opt"><label>Blend <span data-valfor="blend">100%</span></label>
+          <input class="range" type="range" min="0" max="100" value="100" data-range="blend">
         </div>
-        <div class="opt"><label>Face Size <span data-valfor="faceSize">100%</span></label>
-          <input class="range" type="range" min="70" max="130" value="100" data-range="faceSize">
+        <div class="opt"><label>Head Size <span data-valfor="faceSize">100%</span></label>
+          <input class="range" type="range" min="60" max="150" value="100" data-range="faceSize">
         </div>
-        <div class="opt hidden" id="finetune-x-wrap"><label>Fine Tune X <span data-valfor="fineX">0</span></label>
-          <input class="range" type="range" min="-40" max="40" value="0" data-range="fineX">
+        <div class="opt"><label>Position X <span data-valfor="posX">0</span></label>
+          <input class="range" type="range" min="-200" max="200" value="0" data-range="posX">
         </div>
-        <div class="opt hidden" id="finetune-y-wrap"><label>Fine Tune Y <span data-valfor="fineY">0</span></label>
-          <input class="range" type="range" min="-40" max="40" value="0" data-range="fineY">
+        <div class="opt"><label>Position Y <span data-valfor="posY">0</span></label>
+          <input class="range" type="range" min="-200" max="200" value="0" data-range="posY">
+        </div>
+        <div class="opt"><label>Rotation <span data-valfor="rotation">0°</span></label>
+          <input class="range" type="range" min="-30" max="30" value="0" data-range="rotation">
+        </div>
+        <div class="opt"><label>Width <span data-valfor="widthScale">100%</span></label>
+          <input class="range" type="range" min="70" max="130" value="100" data-range="widthScale">
+        </div>
+        <div class="opt"><label>Height <span data-valfor="heightScale">100%</span></label>
+          <input class="range" type="range" min="70" max="130" value="100" data-range="heightScale">
+        </div>
+        <div class="opt"><label>Neck Fade <span data-valfor="neckFade">40%</span></label>
+          <input class="range" type="range" min="0" max="100" value="40" data-range="neckFade">
+        </div>
+        <div class="opt"><label>Mask Expand <span data-valfor="maskExpand">0</span></label>
+          <input class="range" type="range" min="-20" max="20" value="0" data-range="maskExpand">
         </div>
       </div>
       <div class="chips">
@@ -130,16 +146,18 @@
         <button class="chip" type="button" id="btn-add-pair">+ Add Pair</button>
         <button class="chip" type="button" data-toggle="hair" aria-pressed="false">Keep Hair</button>
         <button class="chip" type="button" data-toggle="glasses" aria-pressed="false">Keep Glasses</button>
-        <button class="chip" type="button" id="btn-finetune" aria-pressed="false">Fine Tune Position</button>
+        <button class="chip" type="button" id="btn-autofit">Auto Fit</button>
+        <button class="chip" type="button" id="btn-reset-adjust">Reset Adjust</button>
       </div>
+      <p class="note left">Tip: after swapping, drag the head on the result to move it.</p>
       <div class="strip"><b>Saved</b><span class="thumbs" id="saved-faces"></span><button class="chip" type="button" id="btn-save-face">+ Save</button></div>
       <div class="strip"><b>Recent</b><span class="thumbs" id="recent-uploads"></span></div>
     </div>
 
     <div class="pane" data-pane="quality">
       <div class="opts">
-        <div class="opt"><label>Edge Feather <span data-valfor="feather">50%</span></label>
-          <input class="range" type="range" min="0" max="100" value="50" data-range="feather">
+        <div class="opt"><label>Edge Feather <span data-valfor="feather">35%</span></label>
+          <input class="range" type="range" min="0" max="100" value="35" data-range="feather">
         </div>
         <div class="opt"><label>Sharpness <span data-valfor="sharp">50%</span></label>
           <input class="range" type="range" min="0" max="100" value="50" data-range="sharp">
@@ -148,7 +166,7 @@
           <input class="range" type="range" min="0" max="100" value="50" data-range="color">
         </div>
         <div class="opt"><label>Output Size</label>
-          <div class="seg" data-seg="output"><button type="button" data-val="original" class="on">Original</button><button type="button" data-val="1080">1080px</button><button type="button" data-val="2048">2K</button></div>
+          <div class="seg" data-seg="output"><button type="button" data-val="1920" class="on">Full HD</button><button type="button" data-val="original">Original</button><button type="button" data-val="2560">2K</button></div>
         </div>
         <div class="opt"><label>Background</label>
           <div class="seg" data-seg="background"><button type="button" data-val="keep" class="on">Keep</button><button type="button" data-val="blur">Blur</button><button type="button" data-val="remove">Remove</button></div>
@@ -206,6 +224,7 @@
       <canvas id="canvas-after"></canvas>
       <span class="tag l">Before</span><span class="tag r">After</span>
       <div class="line" id="compare-line"></div>
+      <div class="head-outline hidden" id="head-outline"></div>
       <input type="range" id="compare-range" min="0" max="100" value="50" aria-label="Before and after">
     </div>
     <div class="actions">

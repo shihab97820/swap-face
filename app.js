@@ -1,23 +1,27 @@
 'use strict';
-/* SwapFace — browser-only photo face swap.
-   Detection/landmarks: @vladmandic/face-api (CDN). Warp: Delaunay triangles
+/* SwapFace — browser-only photo head/face swap.
+   Default mode is Full Head: the whole head from the neck up (hair, ears,
+   face, jaw, neck) is cut out with person segmentation, aligned by
+   landmarks and pasted over the target, whose original head is erased and
+   inpainted first. Face Only mode warps just the inner face: detection/
+   landmarks from @vladmandic/face-api (CDN), Delaunay triangles
    (d3-delaunay) with affine mapping, hull mask feathering and color match.
    Photos never leave the device. */
 
 const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/';
 const SAMPLES = [
-  'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=800&q=80',
-  'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=800&q=80',
-  'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=800&q=80',
-  'https://images.unsplash.com/photo-1438761681033-6461ffad8d80?w=800&q=80'
+  'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=1600&q=85',
+  'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=1600&q=85',
+  'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=1600&q=85',
+  'https://images.unsplash.com/photo-1438761681033-6461ffad8d80?w=1600&q=85'
 ];
 const TEMPLATES = [
-  'https://images.unsplash.com/photo-1529626455594-4ff0802cfb7e?w=800&q=80',
-  'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=800&q=80',
-  'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800&q=80',
-  'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=800&q=80'
+  'https://images.unsplash.com/photo-1529626455594-4ff0802cfb7e?w=1600&q=85',
+  'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=1600&q=85',
+  'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=1600&q=85',
+  'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=1600&q=85'
 ];
-const MAX_DIM = 1600; // working resolution cap, keeps phones fast
+const MAX_DIM = 2560; // working resolution cap (Full HD and above stay detailed)
 
 const $ = (s, r) => (r || document).querySelector(s);
 const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
@@ -28,9 +32,11 @@ const state = {
   mode: 'single',
   toggles: { enhance: true, skin: true, lighting: true, hd: false, hair: false,
              glasses: false, restore: false, blurOthers: false, blurFace: false, dark: false },
-  segs: { faces: 'selected', expression: 'target', output: 'original',
+  segs: { swapMode: 'full', faces: 'selected', expression: 'target', output: '1920',
           background: 'keep', crop: 'original', filter: 'none' },
-  ranges: { blend: 80, faceSize: 100, feather: 50, sharp: 50, color: 50, fineX: 0, fineY: 0 },
+  ranges: { blend: 100, faceSize: 100, feather: 35, sharp: 50, color: 50,
+            posX: 0, posY: 0, rotation: 0, widthScale: 100, heightScale: 100,
+            neckFade: 40, maskExpand: 0 },
   sides: {
     source: { img: null, faces: [], selected: 0, sampleIdx: 0 },
     target: { img: null, faces: [], selected: 0, sampleIdx: 1 }
@@ -45,7 +51,8 @@ const state = {
   cancelled: false,
   modelsReady: null,
   installPrompt: null,
-  lastSide: 'source'
+  lastSide: 'source',
+  headCache: null // cached Full Head plate + cutouts for live manual adjust
 };
 
 /* ---------- small UI helpers ---------- */
@@ -310,8 +317,8 @@ function prepareTargetPoints(srcFace, tgtFace) {
   const center = avg(pts);
   const scale = state.ranges.faceSize / 100;
   pts = pts.map(p => ({
-    x: center.x + (p.x - center.x) * scale + state.ranges.fineX,
-    y: center.y + (p.y - center.y) * scale + state.ranges.fineY
+    x: center.x + (p.x - center.x) * scale + state.ranges.posX,
+    y: center.y + (p.y - center.y) * scale + state.ranges.posY
   }));
   return pts;
 }
@@ -508,43 +515,14 @@ function blurRegion(canvas, box, radius) {
   ctx.restore();
 }
 
-/* Person mask via MediaPipe Selfie Segmentation, ellipse fallback. */
-let segPromise = null;
-function loadSegmentation() {
-  if (segPromise) return segPromise;
-  segPromise = new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = 'https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/selfie_segmentation.js';
-    script.onload = () => {
-      try {
-        const seg = new SelfieSegmentation({
-          locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/' + f
-        });
-        seg.setOptions({ modelSelection: 1 });
-        resolve(seg);
-      } catch (e) { reject(e); }
-    };
-    script.onerror = reject;
-    document.head.appendChild(script);
-  });
-  segPromise.catch(() => { segPromise = null; });
-  return segPromise;
-}
-async function personMask(canvas, faceBox) {
+/* Person mask via MODNet matting (soft alpha), ellipse fallback.
+   (MediaPipe Selfie Segmentation was dropped: its wasm init can block the
+   main thread in some browsers, and MODNet hair edges look better.) */
+async function personMaskInfo(canvas, faceBox) {
   try {
-    const seg = await loadSegmentation();
-    const mask = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('segmentation timeout')), 20000);
-      seg.onResults(res => {
-        clearTimeout(timer);
-        const c = document.createElement('canvas');
-        c.width = canvas.width; c.height = canvas.height;
-        c.getContext('2d').drawImage(res.segmentationMask, 0, 0, c.width, c.height);
-        resolve(c);
-      });
-      seg.send({ image: canvas }).catch(reject);
-    });
-    return mask;
+    const mask = await modnetAlpha(canvas);
+    if (mask) return { mask, ok: true };
+    throw new Error('matting unavailable');
   } catch (e) {
     // Fallback: feathered ellipse around the person (face + body below).
     const c = document.createElement('canvas');
@@ -557,8 +535,11 @@ async function personMask(canvas, faceBox) {
     ctx.beginPath();
     ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.fillStyle = '#fff'; ctx.fill();
-    return featherMask(c, Math.max(4, canvas.width / 90));
+    return { mask: featherMask(c, Math.max(4, canvas.width / 90)), ok: false };
   }
+}
+async function personMask(canvas, faceBox) {
+  return (await personMaskInfo(canvas, faceBox)).mask;
 }
 async function applyBackground(canvas, faceBox) {
   const mode = state.segs.background;
@@ -587,6 +568,7 @@ function resizeOutput(canvas) {
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(out, 0, 0, c.width, c.height);
     out = c;
+    if (k > 1) sharpen(out, 0.18); // keep Full HD upscale crisp
   }
   if (state.toggles.hd) {
     const c = document.createElement('canvas');
@@ -599,56 +581,590 @@ function resizeOutput(canvas) {
   return out;
 }
 
-/* ---------- core swap ---------- */
-async function swapOnto(srcCanvas, srcFaces, tgtCanvas, tgtFaces, onStep) {
-  const pairs = state.segs.faces === 'all'
-    ? tgtFaces.map((_, t) => ({ s: state.sides.source.selected, t }))
-    : state.pairs.filter(p => srcFaces[p.s] && tgtFaces[p.t]);
-  if (!pairs.length) throw new Error('No face pair selected. Tap a face in each photo.');
-  let base = document.createElement('canvas');
-  base.width = tgtCanvas.width; base.height = tgtCanvas.height;
-  base.getContext('2d').drawImage(tgtCanvas, 0, 0);
-
-  for (let n = 0; n < pairs.length; n++) {
-    if (state.cancelled) throw new Error('Cancelled.');
-    const srcFace = srcFaces[pairs[n].s];
-    const tgtFace = tgtFaces[pairs[n].t];
-    const srcPts = extendedPoints(srcFace.points, state.toggles.hair);
-    const tgtRaw = prepareTargetPoints(srcFace, tgtFace);
-    const tgtPts = extendedPoints(tgtRaw, state.toggles.hair);
-    if (onStep) onStep(20 + 55 * (n / pairs.length), 'Swapping face ' + (n + 1) + ' of ' + pairs.length + '...');
-    await new Promise(r => setTimeout(r, 10));
-
-    const warped = warpFace(srcCanvas, srcPts, tgtPts, base.width, base.height);
-    const { mask } = hullMask(tgtPts, base.width, base.height, 1.04);
-    colorCorrect(warped, mask, base);
-    const feather = (state.ranges.feather / 100) * Math.max(2, tgtFace.box.width * 0.09);
-    applyMaskAlpha(warped, featherMask(mask, feather));
-    const bctx = base.getContext('2d');
-    bctx.save();
-    bctx.globalAlpha = state.ranges.blend / 100;
-    bctx.drawImage(warped, 0, 0);
-    bctx.restore();
-
-    const browY = avg(tgtRaw.slice(17, 27)).y;
-    const eyeY = avg(tgtRaw.slice(36, 48)).y;
-    if (state.toggles.hair) {
-      preserveStrip(base, tgtCanvas, 0, browY - tgtFace.box.height * 0.16,
-                    Math.max(4, tgtFace.box.height * 0.10));
-    }
-    if (state.toggles.glasses) {
-      preserveStrip(base, tgtCanvas, eyeY - tgtFace.box.height * 0.10,
-                    eyeY + tgtFace.box.height * 0.10,
-                    Math.max(3, tgtFace.box.height * 0.05));
+/* ---------- ONNX head parsing + matting ----------
+   Primary Full Head mask source, chosen after comparing options:
+   - SegFormer-B0 face parsing (19 classes: hair, ears, neck, cloth...)
+     gives the cleanest head-vs-clothes boundary at 512px crop resolution.
+   - MODNet portrait matting gives soft alpha for hair strands.
+   Combined: parsing decides WHAT is head, MODNet decides soft edge alpha.
+   MediaPipe Selfie Multiclass was the runner-up (256px, heavier runtime);
+   BiSeNet parsing is larger (53MB); RMBG/BiRefNet are far larger and do
+   not separate head from clothes. Fallbacks: parsing only -> MediaPipe
+   Selfie Segmentation -> ellipse. Models load lazily on first Full Head
+   swap and are cached by the browser/service worker. */
+const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.wasm.min.js';
+const ORT_WASM_PATH = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+const PARSE_MODEL_URL = 'https://huggingface.co/yakhyo/face-parsing-segformer-b0/resolve/main/onnx/segformer_b0.onnx';
+const MODNET_MODEL_URL = 'https://huggingface.co/Xenova/modnet/resolve/main/onnx/model_fp16.onnx';
+let ortPromise = null;
+const ortSessions = {};
+function withTimeout(promise, ms, label) {
+  return Promise.race([promise, new Promise((_, reject) =>
+    setTimeout(() => reject(new Error(label + ' timed out')), ms))]);
+}
+function loadOrt() {
+  if (ortPromise) return ortPromise;
+  ortPromise = withTimeout(new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = ORT_URL;
+    script.onload = () => {
+      try {
+        ort.env.wasm.wasmPaths = ORT_WASM_PATH;
+        ort.env.wasm.numThreads = 1; // GitHub Pages has no COOP/COEP for threads
+        resolve(ort);
+      } catch (e) { reject(e); }
+    };
+    script.onerror = reject;
+    document.head.appendChild(script);
+  }), 60000, 'AI runtime load');
+  ortPromise.catch(() => { ortPromise = null; });
+  return ortPromise;
+}
+async function ortSession(key, url) {
+  if (!ortSessions[key]) {
+    const o = await loadOrt();
+    ortSessions[key] = withTimeout(
+      o.InferenceSession.create(url, { executionProviders: ['wasm'] }),
+      180000, 'Model download');
+    ortSessions[key].catch(() => { delete ortSessions[key]; });
+  }
+  return ortSessions[key];
+}
+function canvasTensor(canvas, mean, std) {
+  const w = canvas.width, h = canvas.height;
+  const d = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+  const data = new Float32Array(3 * w * h);
+  for (let i = 0; i < w * h; i++) {
+    for (let ch = 0; ch < 3; ch++) {
+      data[ch * w * h + i] = (d[i * 4 + ch] / 255 - mean[ch]) / std[ch];
     }
   }
+  return data;
+}
+/* SegFormer face parsing on a head crop. Returns a full-size alpha mask of
+   head classes (hair/ears/neck/face...), or null on failure. */
+const HEAD_CLASSES = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18]);
+async function parseHeadMask(canvas, face, keepHair) {
+  const o = await loadOrt();
+  const session = await ortSession('parse', PARSE_MODEL_URL);
+  const f = faceFrame(face);
+  const side = Math.max(f.faceW * 3.4, f.faceH * 3.9);
+  const cx = f.browC.x, cy = f.browC.y + f.faceH * 0.35;
+  const x0 = cx - side / 2, y0 = cy - side / 2;
+  const crop = document.createElement('canvas');
+  crop.width = 512; crop.height = 512;
+  const cctx = crop.getContext('2d');
+  cctx.fillStyle = '#808080'; cctx.fillRect(0, 0, 512, 512);
+  cctx.drawImage(canvas, x0, y0, side, side, 0, 0, 512, 512);
+  const input = new o.Tensor('float32',
+    canvasTensor(crop, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]), [1, 3, 512, 512]);
+  const out = await withTimeout(session.run({ input }), 120000, 'Head parsing');
+  const scores = out[Object.keys(out)[0]];
+  const [, classes, oh, ow] = scores.dims;
+  const sd = scores.data;
+  const maskSmall = document.createElement('canvas');
+  maskSmall.width = ow; maskSmall.height = oh;
+  const mctx = maskSmall.getContext('2d');
+  const img = mctx.createImageData(ow, oh);
+  for (let i = 0; i < ow * oh; i++) {
+    let best = 0, bestV = -Infinity;
+    for (let c = 0; c < classes; c++) {
+      const v = sd[c * ow * oh + i];
+      if (v > bestV) { bestV = v; best = c; }
+    }
+    const isHead = HEAD_CLASSES.has(best) && !(keepHair && (best === 17 || best === 18));
+    img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = 255;
+    img.data[i * 4 + 3] = isHead ? 255 : 0;
+  }
+  mctx.putImageData(img, 0, 0);
+  const mask = document.createElement('canvas');
+  mask.width = canvas.width; mask.height = canvas.height;
+  const ctx = mask.getContext('2d');
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(maskSmall, 0, 0, ow, oh, x0, y0, side, side);
+  return mask;
+}
+/* MODNet soft alpha matte for the whole photo, or null on failure. */
+async function modnetAlpha(canvas) {
+  const o = await loadOrt();
+  const session = await ortSession('modnet', MODNET_MODEL_URL);
+  const short = Math.min(canvas.width, canvas.height);
+  const k = 512 / short;
+  const w = Math.max(32, Math.round(canvas.width * k / 32) * 32);
+  const h = Math.max(32, Math.round(canvas.height * k / 32) * 32);
+  const small = document.createElement('canvas');
+  small.width = w; small.height = h;
+  small.getContext('2d').drawImage(canvas, 0, 0, w, h);
+  const input = new o.Tensor('float32',
+    canvasTensor(small, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]), [1, 3, h, w]);
+  const out = await withTimeout(session.run({ input }), 120000, 'Hair matting');
+  const matte = out[Object.keys(out)[0]];
+  const md = matte.data;
+  const maskSmall = document.createElement('canvas');
+  maskSmall.width = w; maskSmall.height = h;
+  const mctx = maskSmall.getContext('2d');
+  const img = mctx.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) {
+    img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = 255;
+    img.data[i * 4 + 3] = clamp(md[i], 0, 1) * 255;
+  }
+  mctx.putImageData(img, 0, 0);
+  const mask = document.createElement('canvas');
+  mask.width = canvas.width; mask.height = canvas.height;
+  const ctx = mask.getContext('2d');
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(maskSmall, 0, 0, canvas.width, canvas.height);
+  return mask;
+}
+function multiplyMaskAlpha(mask, alphaMask) {
+  const c = document.createElement('canvas');
+  c.width = mask.width; c.height = mask.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(mask, 0, 0);
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(alphaMask, 0, 0);
+  return c;
+}
+/* Best available head mask for one face. Returns {mask, quality} where
+   quality is 'parsing+matting' | 'parsing' | 'segmentation' | 'ellipse'. */
+async function headMaskFor(canvas, face, keepHair, wantSoft) {
+  let parsed = null;
+  try { parsed = await parseHeadMask(canvas, face, keepHair); } catch (e) { parsed = null; }
+  if (parsed) {
+    if (wantSoft) {
+      try {
+        const alpha = await modnetAlpha(canvas);
+        if (alpha) return { mask: multiplyMaskAlpha(parsed, alpha), quality: 'parsing+matting' };
+      } catch (e) { /* parsing alone is still good */ }
+    }
+    return { mask: parsed, quality: 'parsing' };
+  }
+  const region = headRegionMask(face, canvas.width, canvas.height,
+    keepHair ? HEAD_PROFILE_KEEP_HAIR : HEAD_PROFILE);
+  try {
+    const info = await withTimeout(personMaskInfo(canvas, face.box), 30000, 'Segmentation');
+    return { mask: intersectMasks(info.mask, region), quality: info.ok ? 'segmentation' : 'ellipse' };
+  } catch (e) {
+    return { mask: region, quality: 'ellipse' };
+  }
+}
 
+/* ---------- full head swap ----------
+   The whole head from the neck up changes: hair, ears, face, jaw and neck.
+   Source head = person segmentation intersected with a tapered head region
+   around the landmarks. The target's original head is erased and filled by
+   diffusion inpainting, then the source head is aligned (eye line, head
+   size) and pasted with a feathered edge and a neck fade at the bottom. */
+
+function faceFrame(face) {
+  const pts = face.points;
+  const browC = avg([avg(pts.slice(17, 22)), avg(pts.slice(22, 27))]);
+  const chin = pts[8];
+  const faceH = Math.max(10, dist(browC, chin));
+  const faceW = Math.max(10, dist(pts[0], pts[16]));
+  let up = { x: browC.x - chin.x, y: browC.y - chin.y };
+  const len = Math.hypot(up.x, up.y) || 1;
+  up = { x: up.x / len, y: up.y / len };
+  const side = { x: -up.y, y: up.x };
+  const eyeL = avg(pts.slice(36, 42)), eyeR = avg(pts.slice(42, 48));
+  return {
+    browC, chin, faceH, faceW, up, side,
+    eyeMid: avg([eyeL, eyeR]),
+    eyeAngle: Math.atan2(eyeR.y - eyeL.y, eyeR.x - eyeL.x)
+  };
+}
+
+/* Tapered head-shaped region in face-local coords. Profile rows are
+   [v, halfWidth] with v in faceH units above the brow (chin is about -1)
+   and halfWidth in faceW units. */
+function headRegionMask(face, w, h, profile) {
+  const f = faceFrame(face);
+  const pt = (u, v) => ({
+    x: f.browC.x + f.side.x * u * f.faceW + f.up.x * v * f.faceH,
+    y: f.browC.y + f.side.y * u * f.faceW + f.up.y * v * f.faceH
+  });
+  const left = profile.map(([v, hw]) => pt(-hw, v));
+  const right = profile.slice().reverse().map(([v, hw]) => pt(hw, v));
+  const poly = left.concat(right);
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.beginPath();
+  poly.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.closePath();
+  ctx.fillStyle = '#fff'; ctx.fill();
+  return c;
+}
+
+/* Source head: hair top down to below the collar line, neck tapered. */
+const HEAD_PROFILE = [
+  [1.08, 0.58], [0.75, 0.78], [0.35, 0.86], [0.0, 0.87], [-0.4, 0.82],
+  [-0.8, 0.66], [-1.0, 0.54], [-1.25, 0.40], [-1.55, 0.42], [-1.85, 0.50]
+];
+/* Keep Hair: face + neck only, nothing above the hairline or at the sides. */
+const HEAD_PROFILE_KEEP_HAIR = [
+  [0.28, 0.52], [0.0, 0.60], [-0.4, 0.60], [-0.8, 0.52],
+  [-1.0, 0.46], [-1.25, 0.38], [-1.55, 0.40], [-1.85, 0.48]
+];
+/* Target erase: wider and longer, so long/wide target hair goes too. */
+const ERASE_PROFILE = [
+  [1.18, 0.72], [0.8, 0.95], [0.35, 1.04], [0.0, 1.05], [-0.4, 1.0],
+  [-0.8, 0.88], [-1.0, 0.78], [-1.3, 0.74], [-1.6, 0.70], [-1.95, 0.66]
+];
+/* Keep Hair erase: only jaw/neck area below the hair. */
+const ERASE_PROFILE_KEEP_HAIR = [
+  [0.05, 0.66], [-0.4, 0.68], [-0.8, 0.60], [-1.0, 0.56],
+  [-1.3, 0.50], [-1.6, 0.52], [-1.95, 0.58]
+];
+
+function intersectMasks(a, b) {
+  const c = document.createElement('canvas');
+  c.width = a.width; c.height = a.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(a, 0, 0);
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(b, 0, 0);
+  return c;
+}
+function dilateMask(mask, radius) {
+  const blurred = featherMask(mask, radius);
+  const ctx = blurred.getContext('2d');
+  const img = ctx.getImageData(0, 0, blurred.width, blurred.height);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const on = d[i + 3] > 24;
+    d[i] = d[i + 1] = d[i + 2] = 255;
+    d[i + 3] = on ? 255 : 0;
+  }
+  ctx.putImageData(img, 0, 0);
+  return blurred;
+}
+
+/* Fill the erased head area by diffusion inpainting on a downscaled grid:
+   unknown pixels repeatedly take the average of their neighbours, so
+   background and clothing colours melt into the hole. */
+function inpaintErase(base, eraseMask, personMask, splitY) {
+  const w = base.width, h = base.height;
+  const scale = Math.min(1, 256 / Math.max(w, h));
+  const gw = Math.max(8, Math.round(w * scale)), gh = Math.max(8, Math.round(h * scale));
+  const small = document.createElement('canvas');
+  small.width = gw; small.height = gh;
+  const sctx = small.getContext('2d');
+  sctx.drawImage(base, 0, 0, gw, gh);
+  const mSmall = document.createElement('canvas');
+  mSmall.width = gw; mSmall.height = gh;
+  mSmall.getContext('2d').drawImage(eraseMask, 0, 0, gw, gh);
+  const img = sctx.getImageData(0, 0, gw, gh).data;
+  const m = mSmall.getContext('2d').getImageData(0, 0, gw, gh).data;
+  let person = null;
+  if (personMask) {
+    const pSmall = document.createElement('canvas');
+    pSmall.width = gw; pSmall.height = gh;
+    pSmall.getContext('2d').drawImage(personMask, 0, 0, gw, gh);
+    person = pSmall.getContext('2d').getImageData(0, 0, gw, gh).data;
+  }
+  const splitRow = splitY ? Math.round(splitY * scale) : gh;
+  const n = gw * gh;
+  const known = new Uint8Array(n);
+  const buf = new Float32Array(n * 3);
+  let sr = 0, sg = 0, sb = 0, sn = 0;
+  for (let i = 0; i < n; i++) {
+    const y = Math.floor(i / gw);
+    // Above the shoulders, fill only from background pixels so clothing
+    // colour does not bleed up into a halo around the new head.
+    const bgOnly = person && y < splitRow;
+    known[i] = (m[i * 4 + 3] < 128 && (!bgOnly || person[i * 4 + 3] < 110)) ? 1 : 0;
+    buf[i * 3] = img[i * 4]; buf[i * 3 + 1] = img[i * 4 + 1]; buf[i * 3 + 2] = img[i * 4 + 2];
+    if (known[i]) { sr += buf[i * 3]; sg += buf[i * 3 + 1]; sb += buf[i * 3 + 2]; sn++; }
+  }
+  if (sn) for (let i = 0; i < n; i++) if (!known[i]) {
+    buf[i * 3] = sr / sn; buf[i * 3 + 1] = sg / sn; buf[i * 3 + 2] = sb / sn;
+  }
+  const next = new Float32Array(buf);
+  for (let iter = 0; iter < 500; iter++) {
+    let changed = 0;
+    for (let y = 0; y < gh; y++) {
+      for (let x = 0; x < gw; x++) {
+        const i = y * gw + x;
+        if (known[i]) continue;
+        let r = 0, g = 0, b = 0, cnt = 0;
+        if (x > 0) { const j = (i - 1) * 3; r += buf[j]; g += buf[j + 1]; b += buf[j + 2]; cnt++; }
+        if (x < gw - 1) { const j = (i + 1) * 3; r += buf[j]; g += buf[j + 1]; b += buf[j + 2]; cnt++; }
+        if (y > 0) { const j = (i - gw) * 3; r += buf[j]; g += buf[j + 1]; b += buf[j + 2]; cnt++; }
+        if (y < gh - 1) { const j = (i + gw) * 3; r += buf[j]; g += buf[j + 1]; b += buf[j + 2]; cnt++; }
+        if (!cnt) continue;
+        next[i * 3] = r / cnt; next[i * 3 + 1] = g / cnt; next[i * 3 + 2] = b / cnt;
+        changed += Math.abs(next[i * 3] - buf[i * 3]);
+      }
+    }
+    buf.set(next);
+    if (changed < n * 0.02) break;
+  }
+  const fillSmall = document.createElement('canvas');
+  fillSmall.width = gw; fillSmall.height = gh;
+  const fctx = fillSmall.getContext('2d');
+  const fimg = fctx.createImageData(gw, gh);
+  for (let i = 0; i < n; i++) {
+    fimg.data[i * 4] = buf[i * 3];
+    fimg.data[i * 4 + 1] = buf[i * 3 + 1];
+    fimg.data[i * 4 + 2] = buf[i * 3 + 2];
+    fimg.data[i * 4 + 3] = 255;
+  }
+  fctx.putImageData(fimg, 0, 0);
+  const fill = document.createElement('canvas');
+  fill.width = w; fill.height = h;
+  const ctx = fill.getContext('2d');
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  ctx.filter = 'blur(' + Math.max(2, w / 240).toFixed(1) + 'px)';
+  ctx.drawImage(fillSmall, 0, 0, w, h);
+  ctx.filter = 'none';
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(featherMask(eraseMask, Math.max(2, w / 220)), 0, 0);
+  base.getContext('2d').drawImage(fill, 0, 0);
+
+  // Above the shoulders, diffusion pulls clothing colour up into a halo.
+  // Instead stretch each row's background colours across the hole, which
+  // keeps the backdrop (bokeh, wall, sky) looking continuous.
+  if (personMask && splitY) {
+    const imgD = base.getContext('2d').getImageData(0, 0, w, h);
+    const orig = document.createElement('canvas');
+    orig.width = w; orig.height = h;
+    // base already has diffusion fill; sample background from it is fine
+    // because background pixels were never erased.
+    const bd = imgD.data;
+    const em = eraseMask.getContext('2d').getImageData(0, 0, w, h).data;
+    const pm = personMask.getContext('2d').getImageData(0, 0, w, h).data;
+    const top = Math.min(h, Math.round(splitY));
+    const leftCol = [], rightCol = [];
+    let lastL = null, lastR = null;
+    for (let y = 0; y < top; y++) {
+      // Hole span in this row, then nearest background colour on each side.
+      let ex0 = -1, ex1 = -1;
+      for (let x = 0; x < w; x++) {
+        if (em[(y * w + x) * 4 + 3] >= 128) { if (ex0 < 0) ex0 = x; ex1 = x; }
+      }
+      let l = null, r = null;
+      if (ex0 >= 0) {
+        for (let x = ex0 - 4; x >= 0; x--) {
+          const i = (y * w + x) * 4;
+          if (pm[i + 3] < 110) { l = [bd[i], bd[i + 1], bd[i + 2], ex0]; break; }
+        }
+        for (let x = ex1 + 4; x < w; x++) {
+          const i = (y * w + x) * 4;
+          if (pm[i + 3] < 110) { r = [bd[i], bd[i + 1], bd[i + 2], ex1]; break; }
+        }
+      }
+      leftCol[y] = l || lastL; rightCol[y] = r || lastR;
+      if (l) lastL = l;
+      if (r) lastR = r;
+    }
+    const smooth = (cols) => cols.map((c, y) => {
+      if (!c) return null;
+      let sr = 0, sg = 0, sb = 0, n = 0;
+      for (let yy = Math.max(0, y - 12); yy <= Math.min(top - 1, y + 12); yy++) {
+        if (!cols[yy]) continue;
+        sr += cols[yy][0]; sg += cols[yy][1]; sb += cols[yy][2]; n++;
+      }
+      return [sr / n, sg / n, sb / n, c[3]];
+    });
+    const L = smooth(leftCol), Rr = smooth(rightCol);
+    const out = document.createElement('canvas');
+    out.width = w; out.height = h;
+    const octx = out.getContext('2d');
+    const oimg = octx.createImageData(w, h);
+    const od = oimg.data;
+    for (let y = 0; y < top; y++) {
+      const l = L[y], r = Rr[y];
+      if (!l && !r) continue;
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        if (em[i + 3] < 40) continue;
+        let col;
+        if (l && r && r[3] > l[3]) {
+          const t = clamp((x - l[3]) / (r[3] - l[3]), 0, 1);
+          const tt = t * t * (3 - 2 * t);
+          col = [lerp(l[0], r[0], tt), lerp(l[1], r[1], tt), lerp(l[2], r[2], tt)];
+        } else col = (l || r).slice(0, 3);
+        od[i] = col[0]; od[i + 1] = col[1]; od[i + 2] = col[2];
+        od[i + 3] = em[i + 3];
+      }
+    }
+    octx.putImageData(oimg, 0, 0);
+    const soft = document.createElement('canvas');
+    soft.width = w; soft.height = h;
+    const sctx2 = soft.getContext('2d');
+    sctx2.filter = 'blur(' + Math.max(3, w / 160).toFixed(1) + 'px)';
+    sctx2.drawImage(out, 0, 0);
+    sctx2.filter = 'none';
+    sctx2.globalCompositeOperation = 'destination-in';
+    sctx2.drawImage(featherMask(eraseMask, Math.max(2, w / 220)), 0, 0);
+    base.getContext('2d').drawImage(soft, 0, 0);
+  }
+}
+
+/* Color-correct a cutout toward precomputed target skin stats. */
+function colorCorrectTo(canvas, mask, srcStats, tgtStats) {
+  const strength = (state.ranges.color / 100) * 0.7;
+  if (strength <= 0 || (!state.toggles.skin && !state.toggles.lighting)) return;
+  if (!srcStats || !tgtStats) return;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = img.data;
+  const m = mask.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+  for (let i = 0; i < d.length; i += 4) {
+    if (m[i + 3] < 8) continue;
+    for (let ch = 0; ch < 3; ch++) {
+      let v = d[i + ch];
+      if (state.toggles.lighting) {
+        const ratio = clamp(tgtStats.std[ch] / srcStats.std[ch], 0.6, 1.6);
+        v = (v - srcStats.mean[ch]) * ratio + srcStats.mean[ch];
+      }
+      if (state.toggles.skin) v += (tgtStats.mean[ch] - srcStats.mean[ch]);
+      d[i + ch] = clamp(lerp(d[i + ch], v, strength), 0, 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/* Prepare one pair: erase target head into the plate, build source cutout.
+   Cached so manual adjustment can recomposite instantly. */
+async function prepareFullHeadPair(cache, srcCanvas, srcFace, tgtCanvas, tgtFace) {
+  const keepHair = state.toggles.hair;
+  const sf = faceFrame(srcFace), tf = faceFrame(tgtFace);
+  const plate = cache.plate;
+
+  // 1) Erase the target's original head (hair included) and inpaint.
+  const tgtHead = await headMaskFor(tgtCanvas, tgtFace, keepHair, false);
+  cache.qualities.push(tgtHead.quality);
+  let eraseMask = dilateMask(tgtHead.mask, Math.max(3, tgtFace.box.width * 0.045));
+  if (!keepHair) {
+    // Catch long-hair strands parsing may miss, above the shoulders.
+    const upperRegion = headRegionMask(tgtFace, plate.width, plate.height, [
+      [1.18, 0.72], [0.8, 0.95], [0.35, 1.04], [0.0, 1.05],
+      [-0.4, 1.0], [-0.8, 0.88], [-1.05, 0.70]
+    ]);
+    const person = await personMaskInfo(tgtCanvas, tgtFace.box).catch(() => null);
+    if (person && person.ok) {
+      const extra = intersectMasks(person.mask, upperRegion);
+      eraseMask.getContext('2d').drawImage(extra, 0, 0);
+      cache.tgtPersonMask = person.mask;
+    }
+  }
+  if (!cache.tgtPersonMask) {
+    const person = await personMaskInfo(tgtCanvas, tgtFace.box).catch(() => null);
+    if (person && person.ok) cache.tgtPersonMask = person.mask;
+  }
+  const splitY = tf.chin.y + tf.faceH * 0.85;
+  inpaintErase(plate, eraseMask, cache.tgtPersonMask || null, splitY);
+
+  // 2) Cut out the source head + neck (soft hair alpha when available).
+  const srcHead = await headMaskFor(srcCanvas, srcFace, keepHair, true);
+  cache.qualities.push(srcHead.quality);
+  const headRegion = headRegionMask(srcFace, srcCanvas.width, srcCanvas.height,
+    keepHair ? HEAD_PROFILE_KEEP_HAIR : HEAD_PROFILE);
+  const headMask = intersectMasks(srcHead.mask, dilateMask(headRegion, Math.max(2, srcFace.box.width * 0.03)));
+  const cutoutImg = document.createElement('canvas');
+  cutoutImg.width = srcCanvas.width; cutoutImg.height = srcCanvas.height;
+  cutoutImg.getContext('2d').drawImage(srcCanvas, 0, 0);
+
+  // 3) Match colour toward the target's skin so the neck join melts in.
+  const srcSkinMask = hullMask(extendedPoints(srcFace.points, true),
+    srcCanvas.width, srcCanvas.height, 0.92).mask;
+  const tgtSkinMask = hullMask(extendedPoints(tgtFace.points, true),
+    tgtCanvas.width, tgtCanvas.height, 0.92).mask;
+  colorCorrectTo(cutoutImg, headMask,
+    colorStats(srcCanvas, srcSkinMask), colorStats(tgtCanvas, tgtSkinMask));
+
+  cache.items.push({
+    img: cutoutImg, mask: headMask, sf, tf, srcFace, tgtFace,
+    autoScale: Math.sqrt((tf.faceW / sf.faceW) * (tf.faceH / sf.faceH)) * 1.04,
+    autoRot: tf.eyeAngle - sf.eyeAngle
+  });
+}
+
+/* Grow/shrink a soft mask by a few px (Mask Expand slider). */
+function adjustMask(mask, expand) {
+  if (!expand) return mask;
+  const blurred = featherMask(mask, Math.abs(expand) * 0.7 + 1);
+  const ctx = blurred.getContext('2d');
+  const img = ctx.getImageData(0, 0, blurred.width, blurred.height);
+  const d = img.data;
+  const shift = expand * 16;
+  for (let i = 0; i < d.length; i += 4) {
+    d[i + 3] = clamp((d[i + 3] - 128) * 1.6 + 128 + shift, 0, 255);
+  }
+  ctx.putImageData(img, 0, 0);
+  return blurred;
+}
+
+/* Composite cached cutouts over the erased plate using current manual
+   values (position, size, rotation, width/height, neck fade, mask
+   expand, feather, blend). No detection/segmentation re-runs. */
+function compositeFullHead(cache) {
+  const base = document.createElement('canvas');
+  base.width = cache.plate.width; base.height = cache.plate.height;
+  base.getContext('2d').drawImage(cache.plate, 0, 0);
+  const R = state.ranges;
+  for (const item of cache.items) {
+    const { sf, tf } = item;
+    const cutout = document.createElement('canvas');
+    cutout.width = item.img.width; cutout.height = item.img.height;
+    cutout.getContext('2d').drawImage(item.img, 0, 0);
+    let mask = adjustMask(item.mask, R.maskExpand - 3);
+    const feather = (R.feather / 100) * Math.max(2, item.srcFace.box.width * 0.05);
+    applyMaskAlpha(cutout, featherMask(mask, feather));
+    // Neck fade: slider controls how much neck is included before fading.
+    const fadeStartV = -(1.02 + (R.neckFade / 100) * 0.55);
+    const fadeEndV = fadeStartV - 0.55;
+    const cctx = cutout.getContext('2d');
+    const from = { x: sf.browC.x + sf.up.x * fadeStartV * sf.faceH,
+                   y: sf.browC.y + sf.up.y * fadeStartV * sf.faceH };
+    const to = { x: sf.browC.x + sf.up.x * fadeEndV * sf.faceH,
+                 y: sf.browC.y + sf.up.y * fadeEndV * sf.faceH };
+    const grad = cctx.createLinearGradient(from.x, from.y, to.x, to.y);
+    grad.addColorStop(0, 'rgba(0,0,0,1)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    cctx.globalCompositeOperation = 'destination-in';
+    cctx.fillStyle = grad;
+    cctx.fillRect(0, 0, cutout.width, cutout.height);
+    cctx.globalCompositeOperation = 'source-over';
+
+    const scale = item.autoScale * (R.faceSize / 100);
+    const bctx = base.getContext('2d');
+    bctx.save();
+    bctx.globalAlpha = R.blend / 100;
+    bctx.translate(tf.eyeMid.x + R.posX, tf.eyeMid.y + R.posY);
+    bctx.rotate(item.autoRot + R.rotation * Math.PI / 180);
+    bctx.scale(scale * R.widthScale / 100, scale * R.heightScale / 100);
+    bctx.translate(-sf.eyeMid.x, -sf.eyeMid.y);
+    bctx.imageSmoothingEnabled = true; bctx.imageSmoothingQuality = 'high';
+    bctx.drawImage(cutout, 0, 0);
+    bctx.restore();
+
+    if (state.toggles.hair) {
+      const browY = avg(item.tgtFace.points.slice(17, 27)).y;
+      preserveStrip(base, cache.tgtCanvas, 0, browY - item.tgtFace.box.height * 0.16,
+                    Math.max(4, item.tgtFace.box.height * 0.10));
+    }
+    if (state.toggles.glasses) {
+      const eyeY = avg(item.tgtFace.points.slice(36, 48)).y;
+      preserveStrip(base, cache.tgtCanvas, eyeY - item.tgtFace.box.height * 0.10,
+                    eyeY + item.tgtFace.box.height * 0.10,
+                    Math.max(3, item.tgtFace.box.height * 0.05));
+    }
+  }
+  return base;
+}
+
+/* Post effects shared by the first swap and manual recomposites. */
+async function finishSwap(base, tgtFaces, pairs, onStep, light) {
   if (state.toggles.blurOthers) {
     const used = new Set(pairs.map(p => p.t));
     tgtFaces.forEach((f, i) => {
       if (!used.has(i)) blurRegion(base, f.box, Math.max(8, f.box.width / 7));
     });
   }
+  if (light) return base;
   if (state.toggles.restore) {
     base = adjustCanvas(base, 'contrast(1.14) saturate(1.22) brightness(1.04)');
     sharpen(base, 0.35);
@@ -662,7 +1178,76 @@ async function swapOnto(srcCanvas, srcFaces, tgtCanvas, tgtFaces, onStep) {
   if (onStep) onStep(82, 'Finishing...');
   const mainBox = tgtFaces[pairs[0].t] ? tgtFaces[pairs[0].t].box : null;
   base = await applyBackground(base, mainBox);
-  return { canvas: resizeOutput(base), faces: pairs.map(p => tgtFaces[p.t]) };
+  return resizeOutput(base);
+}
+
+/* ---------- core swap ---------- */
+async function swapOnto(srcCanvas, srcFaces, tgtCanvas, tgtFaces, onStep) {
+  const pairs = state.segs.faces === 'all'
+    ? tgtFaces.map((_, t) => ({ s: state.sides.source.selected, t }))
+    : state.pairs.filter(p => srcFaces[p.s] && tgtFaces[p.t]);
+  if (!pairs.length) throw new Error('No face pair selected. Tap a face in each photo.');
+
+  if (state.segs.swapMode === 'full') {
+    if (onStep) onStep(10, 'Downloading head model (first time)...');
+    const plate = document.createElement('canvas');
+    plate.width = tgtCanvas.width; plate.height = tgtCanvas.height;
+    plate.getContext('2d').drawImage(tgtCanvas, 0, 0);
+    const cache = { plate, items: [], tgtCanvas, tgtFaces, pairs, qualities: [] };
+    for (let n = 0; n < pairs.length; n++) {
+      if (state.cancelled) throw new Error('Cancelled.');
+      if (onStep) onStep(18 + 55 * (n / pairs.length),
+        'Swapping full head ' + (n + 1) + ' of ' + pairs.length + '...');
+      await new Promise(r => setTimeout(r, 10));
+      await prepareFullHeadPair(cache, srcCanvas, srcFaces[pairs[n].s],
+        tgtCanvas, tgtFaces[pairs[n].t]);
+    }
+    state.headCache = cache;
+    if (cache.qualities.includes('ellipse')) {
+      toast('Head detection is limited on this photo. Result may be rough.');
+    }
+    const base = compositeFullHead(cache);
+    const done = await finishSwap(base, tgtFaces, pairs, onStep, false);
+    return { canvas: done, faces: pairs.map(p => tgtFaces[p.t]) };
+  }
+
+  state.headCache = null;
+  let base = document.createElement('canvas');
+  base.width = tgtCanvas.width; base.height = tgtCanvas.height;
+  base.getContext('2d').drawImage(tgtCanvas, 0, 0);
+  for (let n = 0; n < pairs.length; n++) {
+    if (state.cancelled) throw new Error('Cancelled.');
+    const srcFace = srcFaces[pairs[n].s];
+    const tgtFace = tgtFaces[pairs[n].t];
+    const srcPts = extendedPoints(srcFace.points, state.toggles.hair);
+    const tgtRaw = prepareTargetPoints(srcFace, tgtFace);
+    const tgtPts = extendedPoints(tgtRaw, state.toggles.hair);
+    if (onStep) onStep(20 + 55 * (n / pairs.length), 'Swapping face ' + (n + 1) + ' of ' + pairs.length + '...');
+    await new Promise(r => setTimeout(r, 10));
+    const warped = warpFace(srcCanvas, srcPts, tgtPts, base.width, base.height);
+    const { mask } = hullMask(tgtPts, base.width, base.height, 1.04);
+    colorCorrect(warped, mask, base);
+    const feather = (state.ranges.feather / 100) * Math.max(2, tgtFace.box.width * 0.09);
+    applyMaskAlpha(warped, featherMask(mask, feather));
+    const bctx = base.getContext('2d');
+    bctx.save();
+    bctx.globalAlpha = state.ranges.blend / 100;
+    bctx.drawImage(warped, 0, 0);
+    bctx.restore();
+    const browY = avg(tgtRaw.slice(17, 27)).y;
+    const eyeY = avg(tgtRaw.slice(36, 48)).y;
+    if (state.toggles.hair) {
+      preserveStrip(base, tgtCanvas, 0, browY - tgtFace.box.height * 0.16,
+                    Math.max(4, tgtFace.box.height * 0.10));
+    }
+    if (state.toggles.glasses) {
+      preserveStrip(base, tgtCanvas, eyeY - tgtFace.box.height * 0.10,
+                    eyeY + tgtFace.box.height * 0.10,
+                    Math.max(3, tgtFace.box.height * 0.05));
+    }
+  }
+  const done = await finishSwap(base, tgtFaces, pairs, onStep, false);
+  return { canvas: done, faces: pairs.map(p => tgtFaces[p.t]) };
 }
 
 /* ---------- edit pipeline (crop / filter / text / blur) ---------- */
@@ -721,15 +1306,19 @@ function renderEdited() {
   after.getContext('2d').drawImage(c, 0, 0);
   updateCompare();
 }
-function showResult() {
+function showResult(scroll) {
   const tgt = state.sides.target.img;
   const before = $('#canvas-before');
-  before.width = state.result.width; before.height = state.result.height;
-  const bctx = before.getContext('2d');
-  if (tgt) bctx.drawImage(tgt, 0, 0, before.width, before.height);
+  if (before.width !== state.result.width || before.height !== state.result.height) {
+    before.width = state.result.width; before.height = state.result.height;
+    const bctx = before.getContext('2d');
+    if (tgt) bctx.drawImage(tgt, 0, 0, before.width, before.height);
+  }
   $('#result-box').classList.remove('hidden');
   renderEdited();
-  $('#result-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  if (scroll !== false) {
+    $('#result-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
 }
 function showStoredResult(src) {
   loadImage(src).then(img => {
@@ -1131,12 +1720,46 @@ $$('[data-seg]').forEach(seg => {
     if (seg.dataset.seg === 'crop' || seg.dataset.seg === 'filter') renderEdited();
   });
 });
+const MANUAL_KEYS = ['posX', 'posY', 'rotation', 'widthScale', 'heightScale',
+  'neckFade', 'maskExpand', 'faceSize', 'blend', 'feather'];
+function rangeLabel(key, value) {
+  if (key === 'rotation') return value + '°';
+  if (['posX', 'posY', 'maskExpand'].includes(key)) return String(value);
+  return value + '%';
+}
+function syncRangeUI() {
+  $$('[data-range]').forEach(input => {
+    const key = input.dataset.range;
+    input.value = state.ranges[key];
+    const label = document.querySelector('[data-valfor="' + key + '"]');
+    if (label) label.textContent = rangeLabel(key, state.ranges[key]);
+  });
+}
+let recompositeQueued = false;
+async function recompositeManual(full) {
+  if (!state.headCache || state.segs.swapMode !== 'full' || !state.result) return;
+  if (recompositeQueued && !full) return;
+  recompositeQueued = true;
+  requestAnimationFrame(async () => {
+    recompositeQueued = false;
+    const cache = state.headCache;
+    const base = compositeFullHead(cache);
+    state.result = await finishSwap(base, cache.tgtFaces, cache.pairs, null, !full);
+    renderEdited();
+    showResult(false);
+    positionHeadOutline();
+  });
+}
 $$('[data-range]').forEach(input => {
   input.addEventListener('input', () => {
     const key = input.dataset.range;
     state.ranges[key] = Number(input.value);
     const label = document.querySelector('[data-valfor="' + key + '"]');
-    if (label) label.textContent = key.startsWith('fine') ? input.value : input.value + '%';
+    if (label) label.textContent = rangeLabel(key, input.value);
+    if (MANUAL_KEYS.includes(key)) { showHeadOutline(); recompositeManual(false); }
+  });
+  input.addEventListener('change', () => {
+    if (MANUAL_KEYS.includes(input.dataset.range)) recompositeManual(true);
   });
 });
 $('#btn-panel').addEventListener('click', () => {
@@ -1151,12 +1774,82 @@ $$('#cats button').forEach(btn => {
     $$('.pane').forEach(p => p.classList.toggle('on', p.dataset.pane === btn.dataset.cat));
   });
 });
-$('#btn-finetune').addEventListener('click', e => {
-  const show = $('#finetune-x-wrap').classList.toggle('hidden') === false;
-  $('#finetune-y-wrap').classList.toggle('hidden', !show);
-  e.currentTarget.classList.toggle('on', show);
-  e.currentTarget.setAttribute('aria-pressed', String(show));
+const MANUAL_DEFAULTS = { posX: 0, posY: 0, rotation: 0, widthScale: 100,
+  heightScale: 100, faceSize: 100, neckFade: 40, maskExpand: 0, blend: 100, feather: 50 };
+$('#btn-autofit').addEventListener('click', () => {
+  ['posX', 'posY', 'rotation', 'widthScale', 'heightScale', 'faceSize']
+    .forEach(k => { state.ranges[k] = MANUAL_DEFAULTS[k]; });
+  syncRangeUI(); showHeadOutline(); recompositeManual(true);
+  toast('Auto Fit: head placement reset to automatic.');
 });
+$('#btn-reset-adjust').addEventListener('click', () => {
+  Object.assign(state.ranges, MANUAL_DEFAULTS);
+  syncRangeUI(); showHeadOutline(); recompositeManual(true);
+  toast('Manual adjustments reset.');
+});
+
+/* Drag the placed head directly on the result preview. */
+let outlineTimer = null;
+function headOutlineBox() {
+  const cache = state.headCache;
+  if (!cache || !cache.items.length || !state.result) return null;
+  const item = cache.items[0];
+  const R = state.ranges;
+  const scale = item.autoScale * (R.faceSize / 100);
+  const cx = item.tf.eyeMid.x + R.posX;
+  const cy = item.tf.eyeMid.y + R.posY - item.tf.faceH * 0.25;
+  const w = item.tf.faceW * 2.1 * scale * R.widthScale / 100;
+  const h = item.tf.faceH * 3.1 * scale * R.heightScale / 100;
+  const kx = state.result.width / cache.plate.width;
+  const ky = state.result.height / cache.plate.height;
+  return { x: (cx - w / 2) * kx, y: (cy - h / 2) * ky, w: w * kx, h: h * ky };
+}
+function positionHeadOutline() {
+  const el = $('#head-outline');
+  const box = headOutlineBox();
+  const after = $('#canvas-after');
+  if (!box || !after.width) { el.classList.add('hidden'); return; }
+  el.style.left = (box.x / after.width * 100) + '%';
+  el.style.top = (box.y / after.height * 100) + '%';
+  el.style.width = (box.w / after.width * 100) + '%';
+  el.style.height = (box.h / after.height * 100) + '%';
+}
+function showHeadOutline() {
+  if (!state.headCache) return;
+  positionHeadOutline();
+  $('#head-outline').classList.remove('hidden');
+  clearTimeout(outlineTimer);
+  outlineTimer = setTimeout(() => $('#head-outline').classList.add('hidden'), 2200);
+}
+(function dragHead() {
+  const compare = $('#compare');
+  let drag = null;
+  compare.addEventListener('pointerdown', e => {
+    if (!state.headCache || state.segs.swapMode !== 'full' || !state.result) return;
+    if (e.target.id === 'compare-range') return;
+    drag = { x: e.clientX, y: e.clientY, posX: state.ranges.posX, posY: state.ranges.posY };
+    compare.setPointerCapture(e.pointerId);
+    showHeadOutline();
+    e.preventDefault();
+  });
+  compare.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const rect = compare.getBoundingClientRect();
+    const kx = state.headCache.plate.width / rect.width;
+    const ky = state.headCache.plate.height / rect.height;
+    state.ranges.posX = Math.round(clamp(drag.posX + (e.clientX - drag.x) * kx, -400, 400));
+    state.ranges.posY = Math.round(clamp(drag.posY + (e.clientY - drag.y) * ky, -400, 400));
+    syncRangeUI(); showHeadOutline(); recompositeManual(false);
+  });
+  const end = () => {
+    if (!drag) return;
+    drag = null;
+    recompositeManual(true);
+  };
+  compare.addEventListener('pointerup', end);
+  compare.addEventListener('pointercancel', end);
+})();
+
 $('#btn-save-face').addEventListener('click', () => {
   const S = state.sides.source;
   if (!S.img) { toast('Add a Source Face photo first.'); return; }
@@ -1256,4 +1949,4 @@ document.addEventListener('keydown', e => {
 })();
 
 /* Exposed for automated testing only; harmless in production. */
-window.__swapface = { state, loadImageInto, runSwap, detectFaces, setMode };
+window.__swapface = { state, loadImageInto, runSwap, detectFaces, setMode, personMaskInfo, headMaskFor, parseHeadMask, modnetAlpha, loadOrt };

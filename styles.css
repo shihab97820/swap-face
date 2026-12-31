@@ -35,6 +35,9 @@ h1{font-size:17px;margin:0;line-height:1.1}
 .exchange{display:grid;place-items:center}
 .exchange button{width:27px;height:27px;border:0;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;cursor:pointer}
 .quick{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;align-items:center}
+.quick .seg{border-radius:999px}
+.quick .seg button{padding:5px 10px;border-radius:999px;font-weight:800}
+.quick .seg button.on{background:var(--accent);color:var(--on-accent);box-shadow:none}
 .chip{border:1px solid var(--border);background:var(--surface);color:var(--muted);border-radius:999px;padding:5px 9px;font:inherit;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap}
 .chip.on{background:var(--accent);color:var(--on-accent);border-color:transparent}
 .optbtn{margin-left:auto;border:1px solid var(--border);background:var(--surface-muted);color:var(--text);border-radius:999px;padding:6px 11px;font:inherit;font-size:11.5px;font-weight:800;cursor:pointer}
@@ -72,6 +75,12 @@ h1{font-size:17px;margin:0;line-height:1.1}
 .tag.l{left:8px}.tag.r{right:8px}
 .line{position:absolute;top:0;bottom:0;width:3px;background:#fff;z-index:4;box-shadow:0 0 0 1px rgba(0,0,0,.2)}
 .compare input{position:absolute;left:12px;right:12px;bottom:8px;z-index:6;width:calc(100% - 24px);accent-color:#fff}
+.compare{touch-action:none;cursor:grab}
+.compare:active{cursor:grabbing}
+.head-outline{position:absolute;z-index:5;border:2px dashed var(--accent);border-radius:14px;pointer-events:none;box-shadow:0 0 0 1px rgba(255,255,255,.65) inset}
+.head-outline:before,.head-outline:after{content:"";position:absolute;width:10px;height:10px;border-radius:50%;background:#fff;border:2px solid var(--accent)}
+.head-outline:before{left:-7px;top:-7px}
+.head-outline:after{right:-7px;bottom:-7px}
 .actions{display:flex;gap:4px;margin-top:7px}
 .actions button{flex:1;border:1px solid var(--border);background:var(--surface-muted);color:var(--text);border-radius:8px;padding:7px 1px;font:inherit;font-size:10.5px;font-weight:800;cursor:pointer;white-space:nowrap}
 .actions button:first-child{background:var(--accent);color:var(--on-accent);border-color:transparent}
