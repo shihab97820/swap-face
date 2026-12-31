@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SwapFace — Swap a face in any photo</title>
+<meta name="description" content="SwapFace: swap a face in any photo, right in your browser. Your photos stay on your device. No watermark.">
+<meta name="theme-color" content="#7c3aed">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="logo" aria-hidden="true">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
+    </div>
+    <div>
+      <h1>SwapFace</h1>
+      <div class="sub">Swap a face in any photo</div>
+    </div>
+    <div class="headbtns">
+      <button class="ib" id="btn-install" type="button">Install</button>
+      <button class="ib" id="btn-dark" type="button" aria-pressed="false">Dark</button>
+    </div>
+  </header>
+
+  <nav class="modes" id="modes" aria-label="Mode">
+    <button type="button" data-mode="single" class="on">Single</button>
+    <button type="button" data-mode="batch">Batch</button>
+    <button type="button" data-mode="templates">Templates</button>
+  </nav>
+
+  <section class="templates card hidden" id="templates-box">
+    <div class="label">Pick a template photo <span>tap to use as target</span></div>
+    <div class="tpl-grid" id="tpl-grid"></div>
+  </section>
+
+  <section class="batch card hidden" id="batch-box">
+    <div class="label">Batch target photos <span id="batch-count">none yet</span></div>
+    <div class="tools">
+      <button type="button" id="batch-add">Add Photos</button>
+      <button type="button" id="batch-clear">Clear</button>
+      <button type="button" id="batch-zip">Download ZIP</button>
+    </div>
+    <div class="batch-grid" id="batch-grid"></div>
+    <input type="file" id="batch-input" accept="image/*" multiple hidden>
+  </section>
+
+  <main class="grid">
+    <section class="card" id="card-source">
+      <div class="label">Source Face <span id="source-status">Step 1</span></div>
+      <div class="photo" id="photo-source">
+        <canvas id="canvas-source"></canvas>
+        <div class="placeholder" id="ph-source">Drop a photo here<br>or use a button below</div>
+      </div>
+      <div class="tools" data-side="source">
+        <button type="button" data-act="upload">Upload</button>
+        <button type="button" data-act="paste">Paste</button>
+        <button type="button" data-act="camera">Camera</button>
+        <button type="button" data-act="url">URL</button>
+        <button type="button" data-act="sample">Sample</button>
+      </div>
+      <input type="file" id="input-source" accept="image/*" hidden>
+    </section>
+
+    <div class="exchange">
+      <button type="button" id="btn-exchange" aria-label="Exchange source and target" title="Exchange">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
+      </button>
+    </div>
+
+    <section class="card" id="card-target">
+      <div class="label">Target Photo <span id="target-status">Step 2</span></div>
+      <div class="photo" id="photo-target">
+        <canvas id="canvas-target"></canvas>
+        <div class="placeholder" id="ph-target">Drop a photo here<br>or use a button below</div>
+      </div>
+      <div class="tools" data-side="target">
+        <button type="button" data-act="upload">Upload</button>
+        <button type="button" data-act="paste">Paste</button>
+        <button type="button" data-act="camera">Camera</button>
+        <button type="button" data-act="url">URL</button>
+        <button type="button" data-act="sample">Sample</button>
+      </div>
+      <input type="file" id="input-target" accept="image/*" hidden>
+    </section>
+  </main>
+
+  <div class="quick">
+    <button class="chip on" type="button" data-toggle="enhance" aria-pressed="true">Enhance</button>
+    <button class="chip on" type="button" data-toggle="skin" aria-pressed="true">Skin Match</button>
+    <button class="chip on" type="button" data-toggle="lighting" aria-pressed="true">Lighting</button>
+    <button class="chip" type="button" data-toggle="hd" aria-pressed="false">HD 2x</button>
+    <button class="optbtn" type="button" id="btn-panel" aria-expanded="false">All Options</button>
+  </div>
+
+  <section class="card panel hidden" id="panel">
+    <div class="cats" id="cats">
+      <button type="button" data-cat="face" class="on">Face</button>
+      <button type="button" data-cat="quality">Quality</button>
+      <button type="button" data-cat="edit">Edit</button>
+      <button type="button" data-cat="more">More</button>
+    </div>
+
+    <div class="pane on" data-pane="face">
+      <div class="opts">
+        <div class="opt"><label>Faces</label>
+          <div class="seg" data-seg="faces"><button type="button" data-val="selected" class="on">Selected</button><button type="button" data-val="all">All Faces</button></div>
+        </div>
+        <div class="opt"><label>Expression</label>
+          <div class="seg" data-seg="expression"><button type="button" data-val="target" class="on">Target</button><button type="button" data-val="source">Source</button></div>
+        </div>
+        <div class="opt"><label>Blend <span data-valfor="blend">80%</span></label>
+          <input class="range" type="range" min="0" max="100" value="80" data-range="blend">
+        </div>
+        <div class="opt"><label>Face Size <span data-valfor="faceSize">100%</span></label>
+          <input class="range" type="range" min="70" max="130" value="100" data-range="faceSize">
+        </div>
+        <div class="opt hidden" id="finetune-x-wrap"><label>Fine Tune X <span data-valfor="fineX">0</span></label>
+          <input class="range" type="range" min="-40" max="40" value="0" data-range="fineX">
+        </div>
+        <div class="opt hidden" id="finetune-y-wrap"><label>Fine Tune Y <span data-valfor="fineY">0</span></label>
+          <input class="range" type="range" min="-40" max="40" value="0" data-range="fineY">
+        </div>
+      </div>
+      <div class="chips">
+        <span id="mapping-chips"></span>
+        <button class="chip" type="button" id="btn-add-pair">+ Add Pair</button>
+        <button class="chip" type="button" data-toggle="hair" aria-pressed="false">Keep Hair</button>
+        <button class="chip" type="button" data-toggle="glasses" aria-pressed="false">Keep Glasses</button>
+        <button class="chip" type="button" id="btn-finetune" aria-pressed="false">Fine Tune Position</button>
+      </div>
+      <div class="strip"><b>Saved</b><span class="thumbs" id="saved-faces"></span><button class="chip" type="button" id="btn-save-face">+ Save</button></div>
+      <div class="strip"><b>Recent</b><span class="thumbs" id="recent-uploads"></span></div>
+    </div>
+
+    <div class="pane" data-pane="quality">
+      <div class="opts">
+        <div class="opt"><label>Edge Feather <span data-valfor="feather">50%</span></label>
+          <input class="range" type="range" min="0" max="100" value="50" data-range="feather">
+        </div>
+        <div class="opt"><label>Sharpness <span data-valfor="sharp">50%</span></label>
+          <input class="range" type="range" min="0" max="100" value="50" data-range="sharp">
+        </div>
+        <div class="opt"><label>Color <span data-valfor="color">50%</span></label>
+          <input class="range" type="range" min="0" max="100" value="50" data-range="color">
+        </div>
+        <div class="opt"><label>Output Size</label>
+          <div class="seg" data-seg="output"><button type="button" data-val="original" class="on">Original</button><button type="button" data-val="1080">1080px</button><button type="button" data-val="2048">2K</button></div>
+        </div>
+        <div class="opt"><label>Background</label>
+          <div class="seg" data-seg="background"><button type="button" data-val="keep" class="on">Keep</button><button type="button" data-val="blur">Blur</button><button type="button" data-val="remove">Remove</button></div>
+        </div>
+      </div>
+      <div class="chips">
+        <button class="chip" type="button" data-toggle="restore" aria-pressed="false">Old Photo Restore</button>
+        <button class="chip" type="button" data-toggle="blurOthers" aria-pressed="false">Blur Other Faces</button>
+      </div>
+    </div>
+
+    <div class="pane" data-pane="edit">
+      <div class="opts">
+        <div class="opt"><label>Crop Size</label>
+          <div class="seg" data-seg="crop"><button type="button" data-val="original" class="on">Original</button><button type="button" data-val="profile">Profile</button><button type="button" data-val="cover">Cover</button><button type="button" data-val="post">Post</button><button type="button" data-val="story">Story</button></div>
+        </div>
+        <div class="opt"><label>Filter</label>
+          <div class="seg" data-seg="filter"><button type="button" data-val="none" class="on">None</button><button type="button" data-val="warm">Warm</button><button type="button" data-val="cool">Cool</button><button type="button" data-val="mono">Mono</button><button type="button" data-val="vivid">Vivid</button></div>
+        </div>
+      </div>
+      <div class="chips">
+        <button class="chip" type="button" id="btn-text">Add Text</button>
+        <button class="chip" type="button" data-toggle="blurFace" aria-pressed="false">Blur Face</button>
+        <button class="chip" type="button" id="btn-zip">Batch ZIP</button>
+      </div>
+      <div class="strip"><b>Recent</b><span class="thumbs" id="recent-results"></span></div>
+      <div class="strip"><b>Favorites</b><span class="thumbs" id="favorites"></span></div>
+    </div>
+
+    <div class="pane" data-pane="more">
+      <div class="chips">
+        <button class="chip" type="button" id="btn-install-2">Install App</button>
+        <button class="chip on" type="button" id="chip-offline">Offline Ready</button>
+        <button class="chip" type="button" id="btn-dark-2" aria-pressed="false">Dark Mode</button>
+        <button class="chip" type="button" id="btn-shortcuts">Shortcuts</button>
+        <button class="chip" type="button" id="btn-clear">Clear History</button>
+      </div>
+      <p class="note left">Ctrl+V Paste &middot; Enter Swap &middot; Ctrl+S Download<br>
+      Your photos stay on your device. No watermark.</p>
+    </div>
+  </section>
+
+  <button class="swap" type="button" id="btn-swap">Swap Faces</button>
+  <div class="progress hidden" id="progress">
+    <span id="progress-label">Working...</span>
+    <div class="bar"><i id="progress-bar"></i></div>
+    <span id="progress-pct">0%</span>
+    <button class="chip" type="button" id="btn-cancel">Cancel</button>
+  </div>
+
+  <section class="card result hidden" id="result-box">
+    <div class="label">Result <span>Drag to compare</span></div>
+    <div class="compare" id="compare">
+      <canvas id="canvas-before"></canvas>
+      <canvas id="canvas-after"></canvas>
+      <span class="tag l">Before</span><span class="tag r">After</span>
+      <div class="line" id="compare-line"></div>
+      <input type="range" id="compare-range" min="0" max="100" value="50" aria-label="Before and after">
+    </div>
+    <div class="actions">
+      <button type="button" id="act-png">PNG</button>
+      <button type="button" id="act-jpg">JPG</button>
+      <button type="button" id="act-copy">Copy</button>
+      <button type="button" id="act-share">Share</button>
+      <button type="button" id="act-fav">Favorite</button>
+      <button type="button" id="act-full">Full</button>
+      <button type="button" id="act-again">Again</button>
+      <button type="button" id="act-reset">Reset</button>
+    </div>
+  </section>
+
+  <p class="note">Your photos stay on your device. No watermark.</p>
+</div>
+
+<div class="modal hidden" id="modal" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="label"><span id="modal-title">Dialog</span><button class="ib" type="button" id="modal-close">Close</button></div>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast" role="status"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/d3-delaunay@6/dist/d3-delaunay.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
